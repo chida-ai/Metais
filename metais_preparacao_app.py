@@ -5,16 +5,16 @@ metais_preparacao_app.py
 Dashboard Metais – Preparação → Análise
 ========================================
 Fluxo:
-  1. Analista preenche planilha_entrada.xlsx com ID Amostra, Matriz e CA.
-  2. App lê a planilha, faz login no myLIMS e busca via API os métodos
-     de cada ID que estão na Etapa "Preparação" da Área de Serviço "Metais".
-  3. Tabela exibe os itens encontrados para revisão do analista.
-  4. Analista seleciona os itens preparados e clica em "Realizar selecionados".
-  5. App executa a sequência Selenium em cada item:
-       • Abre o grid Pós-Recebimento e filtra pelo ID
-       • Seleciona a linha do método
-       • Clica em Realizar → confirma modais → clica em Realizar Etapa
-  6. Itens realizados são gravados em historico_metais.xlsx com data/hora.
+  1. Analista preenche planilha_entrada.xlsx com ID Amostra, Matriz, CA e Preparo (A-E).
+  2. App consulta a tabela de métodos (Metodos_Metais.xlsx) para saber quais
+     métodos devem receber baixa para aquele tipo de Preparo.
+     Ex.: Preparo A → dá baixa em Dureza, Metais Totais I, Metais Totais II, etc.
+  3. Para cada ID da planilha de entrada, busca no myLIMS via API os métodos
+     da lista do Preparo que estejam em Etapa=Preparação e Área=Metais.
+  4. Tabela exibe os itens encontrados para revisão do analista.
+  5. Analista seleciona e clica em "Realizar selecionados".
+  6. App executa a sequência Selenium (filtro → linha → Realizar → Realizar Etapa).
+  7. Todos os itens processados são gravados em historico_metais.xlsx.
 
 Dependências:
     python -m pip install PyQt6 selenium webdriver-manager pandas requests openpyxl
@@ -32,7 +32,7 @@ import sys
 import time
 import unicodedata
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 from PyQt6.QtCore import QThread, Qt, pyqtSignal
@@ -58,7 +58,7 @@ from PyQt6.QtWidgets import (
 )
 
 # ---------------------------------------------------------------------------
-# Imports pesados carregados sob demanda (mantém UI responsiva ao iniciar)
+# Imports pesados carregados sob demanda
 # ---------------------------------------------------------------------------
 pd = requests = webdriver = None
 By = Keys = ChromeOptions = EdgeOptions = None
@@ -116,11 +116,103 @@ GRID_URL = f"{BASE_URL}/Main.cshtml#AnalysesTasks/AfterReceive/List"
 PASTA_APP = os.path.dirname(os.path.abspath(__file__))
 ARQ_ENTRADA = os.path.join(PASTA_APP, "planilha_entrada.xlsx")
 ARQ_HISTORICO = os.path.join(PASTA_APP, "historico_metais.xlsx")
+ARQ_METODOS = os.path.join(PASTA_APP, "Metodos_Metais.xlsx")
 
-# Termos aceitos para identificar a etapa de Preparação no myLIMS
+# Colunas de preparo no Metodos_Metais.xlsx → letra do Preparo
+COLUNAS_PREPARO = {
+    "PREPARO A": "A",
+    "PREEPARO B": "B",   # typo original mantido para compatibilidade
+    "PREPARO B": "B",
+    "PREPARO C": "C",
+    "PREPARO D": "D",
+    "PREPARO E": "E",
+}
+
 ETAPAS_PREPARACAO = {"PREPARACAO", "PREPARAÇÃO", "PREPARO", "PREPARATION"}
-# Termos aceitos para identificar a área de Metais
 AREAS_METAIS = {"METAIS", "METALS", "METAL"}
+
+
+# ---------------------------------------------------------------------------
+# Tabela de métodos por Preparo
+# ---------------------------------------------------------------------------
+
+class TabelaMetodos:
+    """
+    Carrega Metodos_Metais.xlsx e indexa quais métodos (por nome normalizado
+    e por ID numérico) pertencem a cada tipo de Preparo (A-E).
+    """
+
+    def __init__(self, caminho: str):
+        self.caminho = caminho
+        # preparo_letra -> set de nomes normalizados
+        self._por_preparo_norm: Dict[str, Set[str]] = {l: set() for l in "ABCDE"}
+        # preparo_letra -> set de IDs (int)
+        self._por_preparo_id: Dict[str, Set[int]] = {l: set() for l in "ABCDE"}
+        # nome_norm -> lista de preparo letras
+        self._metodo_preparo: Dict[str, List[str]] = {}
+        self._carregar()
+
+    def _carregar(self):
+        import openpyxl
+        wb = openpyxl.load_workbook(self.caminho, data_only=True)
+        ws = wb.active
+        cabecalho = [str(c.value or "").strip() for c in ws[1]]
+
+        # Mapeia coluna -> letra do preparo
+        col_preparo: Dict[int, str] = {}
+        for i, nome_col in enumerate(cabecalho):
+            letra = COLUNAS_PREPARO.get(nome_col.upper())
+            if letra:
+                col_preparo[i] = letra
+
+        col_id = next((i for i, h in enumerate(cabecalho) if h.lower() == "id"), None)
+        col_nome = next(
+            (i for i, h in enumerate(cabecalho) if "identific" in h.lower()),
+            None,
+        )
+
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            if not any(row):
+                continue
+            id_val = row[col_id] if col_id is not None else None
+            nome_val = row[col_nome] if col_nome is not None else None
+            if not nome_val:
+                continue
+            nome_n = norm(str(nome_val))
+
+            for col_idx, letra in col_preparo.items():
+                marcado = str(row[col_idx] or "").strip().upper() in ("X", "S", "SIM", "1")
+                if marcado:
+                    self._por_preparo_norm[letra].add(nome_n)
+                    if id_val and str(id_val).isdigit():
+                        self._por_preparo_id[letra].add(int(id_val))
+                    self._metodo_preparo.setdefault(nome_n, [])
+                    if letra not in self._metodo_preparo[nome_n]:
+                        self._metodo_preparo[nome_n].append(letra)
+
+    def metodos_do_preparo(self, letra: str) -> Set[str]:
+        """Retorna set de nomes normalizados dos métodos do Preparo X."""
+        return self._por_preparo_norm.get(letra.upper(), set())
+
+    def ids_do_preparo(self, letra: str) -> Set[int]:
+        """Retorna set de IDs numéricos do Preparo X."""
+        return self._por_preparo_id.get(letra.upper(), set())
+
+    def preparo_do_metodo(self, nome: str) -> List[str]:
+        return self._metodo_preparo.get(norm(nome), [])
+
+    def metodo_pertence_ao_preparo(self, nome: str, letra: str) -> bool:
+        return norm(nome) in self._por_preparo_norm.get(letra.upper(), set())
+
+    def todas_letras(self) -> List[str]:
+        return sorted(k for k, v in self._por_preparo_norm.items() if v)
+
+    def resumo(self) -> str:
+        linhas = []
+        for letra in self.todas_letras():
+            nomes = sorted(self._por_preparo_norm[letra])
+            linhas.append(f"Preparo {letra} ({len(nomes)} métodos): {', '.join(nomes[:5])}{'…' if len(nomes) > 5 else ''}")
+        return "\n".join(linhas)
 
 
 # ---------------------------------------------------------------------------
@@ -214,23 +306,13 @@ def fmt_date(dt: Optional[datetime]) -> str:
     return "" if not dt else dt.strftime("%d/%m/%Y %H:%M")
 
 
-def unique_preserve(seq: Iterable[Any]) -> List[Any]:
-    out, seen = [], set()
-    for x in seq:
-        if x not in seen:
-            seen.add(x)
-            out.append(x)
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Selenium – navegador
 # ---------------------------------------------------------------------------
 
 def achar_chrome() -> str:
     paths = [
-        shutil.which("chrome"),
-        shutil.which("google-chrome"),
+        shutil.which("chrome"), shutil.which("google-chrome"),
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
@@ -378,142 +460,65 @@ class MyLimsClient:
         url = f"{BASE_URL}/api/SampleMethodApi/GetTaskList?beforeReceive=false&%24top=1"
         return self.get_json(url, timeout=20) is not None
 
-    def buscar_tarefas_preparacao_metais(self, page_size: int = 100, max_pages: int = 50) -> List[Dict]:
-        """Busca tarefas com etapa Preparação na área de Metais."""
-        # Tenta diferentes variações do nome da etapa para cobrir o myLIMS
-        filtros_etapa = [
-            "Preparação",
-            "Preparo",
-            "Preparacao",
-            "Preparation",
-        ]
-
-        todos: List[Dict] = []
-        vistos: set = set()
-
-        for nome_etapa in filtros_etapa:
-            filtro = (
-                f"(CurrentStatus/MethodStatus/Identification eq '{nome_etapa}'"
-                f" and InExecution eq false)"
-            )
-            url_base = (
-                f"{BASE_URL}/api/SampleMethodApi/GetTaskList"
-                f"?beforeReceive=false"
-                f"&%24filter={quote(filtro, safe='()/ $=')}"
-            )
-
-            for page in range(max_pages):
-                skip = page * page_size
-                url = f"{url_base}&%24top={page_size}&%24skip={skip}"
-                payload = self.get_json(url, timeout=90)
-                items = extrair_lista(payload)
-                if not items:
-                    break
-
-                novos = 0
-                for item in items:
-                    # Filtra pela área de Metais
-                    area = first_text(first_value(item, ["ServiceArea"], {}), ["Identification"])
-                    if not eh_area_metais(area):
-                        continue
-                    key = first_value(item, ["SampleMethodId", "Id"], str(item)[:100])
-                    if key in vistos:
-                        continue
-                    vistos.add(key)
-                    todos.append(item)
-                    novos += 1
-
-                self.log(f"Etapa '{nome_etapa}' pág {page+1}: {len(items)} item(ns), {novos} novo(s) em Metais.")
-                if len(items) < page_size or novos == 0:
-                    break
-
-        return todos
-
     def buscar_tarefas_por_sample_id(self, sample_id: str) -> List[Dict]:
-        """Busca tarefas de Preparação/Metais para um ID de amostra específico."""
+        """Retorna todas as tarefas em Preparação/Metais para o ID informado."""
         filtro = f"(Sample/Id eq {sample_id} and InExecution eq false)"
         url = (
             f"{BASE_URL}/api/SampleMethodApi/GetTaskList"
             f"?beforeReceive=false"
             f"&%24filter={quote(filtro, safe='()/ $=')}"
-            f"&%24top=50"
+            f"&%24top=100"
         )
         items = extrair_lista(self.get_json(url, timeout=60))
         resultado = []
         for item in items:
-            etapa = first_text(first_value(item, ["CurrentStatus", "CurrentStatus.MethodStatus"], {}), ["Identification"])
-            # Tenta também pelo caminho aninhado
-            if not etapa:
-                status_obj = item.get("CurrentStatus") or {}
-                if isinstance(status_obj, dict):
-                    ms = status_obj.get("MethodStatus") or {}
-                    etapa = ms.get("Identification", "") if isinstance(ms, dict) else ""
+            etapa = _extrair_etapa(item)
             area = first_text(first_value(item, ["ServiceArea"], {}), ["Identification"])
             if eh_etapa_preparacao(etapa) and eh_area_metais(area):
                 resultado.append(item)
         return resultado
 
 
-# ---------------------------------------------------------------------------
-# Transformação
-# ---------------------------------------------------------------------------
-
-def tarefa_row(item: Dict, entrada: Dict) -> Dict[str, Any]:
-    """Converte um item da API + entrada da planilha em linha para a tabela."""
-    sample = first_value(item, ["Sample"], {}) or {}
-    method = first_value(item, ["Method"], {}) or {}
-    status_obj = item.get("CurrentStatus") or {}
-    if isinstance(status_obj, dict):
-        ms = status_obj.get("MethodStatus") or {}
-        etapa = ms.get("Identification", "") if isinstance(ms, dict) else ""
-    else:
-        etapa = ""
-    service = first_value(item, ["ServiceArea"], {}) or {}
-
-    sample_id = first_value(sample, ["Id"], first_value(item, ["SampleId"], ""))
-    metodo = first_text(method, ["Identification"])
-    coleta = parse_date(first_value(sample, ["TakenDateTime"], None))
-    recebido = parse_date(first_value(sample, ["ReceivedTime"], None))
-    prazo = parse_date(first_value(item, ["AnalysisDeadline"], None))
-
-    return {
-        "__ID_AMOSTRA__": str(sample_id),
-        "__METODO__": metodo,
-        "__SAMPLE_METHOD_ID__": first_value(item, ["SampleMethodId", "Id"], ""),
-        "ID Amostra": str(sample_id),
-        "Nº Amostra": first_text(sample, ["ControlNumber"]),
-        "Identificação": first_text(sample, ["Identification"]),
-        "Matriz": entrada.get("Matriz", ""),
-        "CA": entrada.get("CA", ""),
-        "Método": metodo,
-        "Etapa": etapa or "Preparação",
-        "Área Serviço": first_text(service, ["Identification"]),
-        "Data Coleta": fmt_date(coleta),
-        "Data Recebimento": fmt_date(recebido),
-        "Prazo Análise": fmt_date(prazo),
-    }
+def _extrair_etapa(item: Dict) -> str:
+    """Extrai o nome da etapa atual do item da API."""
+    # Tenta diferentes caminhos que o myLIMS pode usar
+    etapa = first_text(
+        first_value(item, ["CurrentStatus"], {}) or {},
+        ["MethodStatus.Identification", "MethodStatus"],
+    )
+    if not etapa:
+        status_obj = item.get("CurrentStatus") or {}
+        if isinstance(status_obj, dict):
+            ms = status_obj.get("MethodStatus") or {}
+            etapa = ms.get("Identification", "") if isinstance(ms, dict) else str(ms)
+    if not etapa:
+        etapa = first_value(item, ["CurrentStatus.MethodStatus.Identification"], "")
+    return str(etapa).strip()
 
 
 # ---------------------------------------------------------------------------
-# Leitura da planilha de entrada
+# Leitura de planilhas
 # ---------------------------------------------------------------------------
 
 def ler_planilha_entrada(caminho: str) -> List[Dict]:
-    """Lê planilha_entrada.xlsx e retorna lista de dicts com ID Amostra, Matriz, CA."""
+    """
+    Lê planilha_entrada.xlsx.
+    Colunas esperadas: ID Amostra, Matriz, CA, Preparo
+    """
     import openpyxl
     wb = openpyxl.load_workbook(caminho, data_only=True)
     ws = wb.active
-    cabecalho = [str(c.value or "").strip() for c in ws[1]]
+    cab = [str(c.value or "").strip() for c in ws[1]]
     linhas = []
     for row in ws.iter_rows(min_row=2, values_only=True):
         if not any(cell is not None and str(cell).strip() for cell in row):
             continue
-        data = {cabecalho[i]: (str(row[i]).strip() if row[i] is not None else "") for i in range(len(cabecalho))}
-        # Normaliza chaves
+        data = {cab[i]: (str(row[i]).strip() if row[i] is not None else "") for i in range(len(cab))}
         entrada = {
-            "ID Amostra": data.get("ID Amostra") or data.get("id amostra") or data.get("ID") or "",
-            "Matriz": data.get("Matriz") or data.get("MATRIZ") or "",
-            "CA": data.get("CA") or data.get("ca") or "",
+            "ID Amostra": (data.get("ID Amostra") or data.get("ID") or "").strip(),
+            "Matriz": (data.get("Matriz") or data.get("MATRIZ") or "").strip(),
+            "CA": (data.get("CA") or "").strip(),
+            "Preparo": (data.get("Preparo") or data.get("PREPARO") or "").strip().upper(),
         }
         if entrada["ID Amostra"]:
             linhas.append(entrada)
@@ -525,12 +530,11 @@ def ler_planilha_entrada(caminho: str) -> List[Dict]:
 # ---------------------------------------------------------------------------
 
 def gravar_historico(registros: List[Dict]):
-    """Acrescenta registros ao historico_metais.xlsx, criando se necessário."""
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
 
-    cabecalho = ["Data Processamento", "ID Amostra", "Matriz", "CA", "Método", "Status", "Observação"]
+    cab = ["Data Processamento", "ID Amostra", "Matriz", "CA", "Preparo", "Método", "Status", "Observação"]
 
     def borda():
         lado = Side(style="thin")
@@ -545,13 +549,13 @@ def gravar_historico(registros: List[Dict]):
         ws.title = "Histórico"
         fill_h = PatternFill("solid", fgColor="375623")
         font_h = Font(bold=True, color="FFFFFF", size=11)
-        for col, txt in enumerate(cabecalho, 1):
+        for col, txt in enumerate(cab, 1):
             cell = ws.cell(row=1, column=col, value=txt)
             cell.fill = fill_h
             cell.font = font_h
             cell.alignment = Alignment(horizontal="center")
             cell.border = borda()
-        larguras = [22, 14, 14, 18, 40, 14, 40]
+        larguras = [22, 14, 14, 18, 10, 42, 14, 40]
         for col, larg in enumerate(larguras, 1):
             ws.column_dimensions[get_column_letter(col)].width = larg
 
@@ -561,6 +565,7 @@ def gravar_historico(registros: List[Dict]):
             reg.get("ID Amostra", ""),
             reg.get("Matriz", ""),
             reg.get("CA", ""),
+            reg.get("Preparo", ""),
             reg.get("Método", ""),
             reg.get("Status", ""),
             reg.get("Observação", ""),
@@ -576,14 +581,15 @@ def gravar_historico(registros: List[Dict]):
 class ColetaWorker(QThread):
     log_msg = pyqtSignal(str)
     progress = pyqtSignal(int)
-    done = pyqtSignal(object)   # emite list[dict] com linhas da tabela
+    done = pyqtSignal(object)   # list[dict]
     error = pyqtSignal(str)
 
-    def __init__(self, login: str, senha: str, entradas: List[Dict]):
+    def __init__(self, login: str, senha: str, entradas: List[Dict], tabela_metodos: TabelaMetodos):
         super().__init__()
         self.login = login
         self.senha = senha
         self.entradas = entradas
+        self.tabela_metodos = tabela_metodos
         self.driver = None
 
     def log(self, msg: str):
@@ -598,7 +604,6 @@ class ColetaWorker(QThread):
             self.driver.get(WORKSPACE_URL)
             time.sleep(3)
 
-            # Login automático se necessário
             url_atual = self.driver.current_url.lower()
             if "identitycenter" in url_atual or "account/login" in url_atual:
                 self.log("Preenchendo login e senha...")
@@ -627,10 +632,8 @@ class ColetaWorker(QThread):
 
                 clicou = False
                 for xp in [
-                    "//button[contains(.,'Fazer login')]",
-                    "//input[@type='submit']",
-                    "//button[contains(.,'Entrar')]",
-                    "//button[contains(.,'Login')]",
+                    "//button[contains(.,'Fazer login')]", "//input[@type='submit']",
+                    "//button[contains(.,'Entrar')]", "//button[contains(.,'Login')]",
                 ]:
                     try:
                         btn = self.driver.find_element(By.XPATH, xp)
@@ -649,7 +652,7 @@ class ColetaWorker(QThread):
             while time.time() < deadline:
                 if muitos_usuarios(self.driver):
                     if time.time() - ultimo_retry >= 15:
-                        self.log("Muitos usuários conectados. Tentando novamente...")
+                        self.log("Muitos usuários. Tentando novamente...")
                         if tentar_novamente_muitos_usuarios(self.driver):
                             ultimo_retry = time.time()
                             time.sleep(5)
@@ -664,37 +667,51 @@ class ColetaWorker(QThread):
                 raise RuntimeError("Sessão não validou. Verifique login/senha ou MFA pendente.")
 
             self.progress.emit(15)
-
-            # Busca por ID específico de cada entrada
             linhas: List[Dict] = []
             total = len(self.entradas)
+
             for i, entrada in enumerate(self.entradas, 1):
                 sid = entrada["ID Amostra"]
-                self.log(f"Buscando ID {sid} ({i}/{total})...")
+                preparo = entrada.get("Preparo", "")
+                self.log(f"Buscando ID {sid} | Preparo {preparo} ({i}/{total})...")
+
+                # Métodos esperados para este Preparo
+                metodos_esperados = self.tabela_metodos.metodos_do_preparo(preparo) if preparo else set()
+                if preparo and not metodos_esperados:
+                    self.log(f"  ⚠ Preparo '{preparo}' não encontrado na tabela de métodos.")
+
+                # Busca tarefas no myLIMS para este ID
                 tarefas = client.buscar_tarefas_por_sample_id(sid)
+
                 if not tarefas:
-                    self.log(f"  ⚠ ID {sid}: sem tarefas de Preparação em Metais.")
-                    # Inclui linha de aviso na tabela mesmo assim
-                    linhas.append({
-                        "__ID_AMOSTRA__": sid,
-                        "__METODO__": "",
-                        "__SAMPLE_METHOD_ID__": "",
-                        "ID Amostra": sid,
-                        "Nº Amostra": "",
-                        "Identificação": "",
-                        "Matriz": entrada.get("Matriz", ""),
-                        "CA": entrada.get("CA", ""),
-                        "Método": "(não encontrado na etapa Preparação/Metais)",
-                        "Etapa": "",
-                        "Área Serviço": "",
-                        "Data Coleta": "",
-                        "Data Recebimento": "",
-                        "Prazo Análise": "",
-                    })
-                else:
-                    for t in tarefas:
-                        linhas.append(tarefa_row(t, entrada))
-                    self.log(f"  ✓ ID {sid}: {len(tarefas)} método(s) encontrado(s).")
+                    self.log(f"  ⚠ ID {sid}: sem tarefas em Preparação/Metais no myLIMS.")
+                    linhas.append(_linha_nao_encontrada(sid, entrada, "sem tarefas em Preparação/Metais"))
+                    self.progress.emit(15 + int(i / total * 80))
+                    continue
+
+                # Filtra apenas os métodos que pertencem ao Preparo informado
+                encontrados_no_preparo = []
+                fora_do_preparo = []
+                for t in tarefas:
+                    nome_metodo = first_text(first_value(t, ["Method"], {}), ["Identification"])
+                    if not preparo or self.tabela_metodos.metodo_pertence_ao_preparo(nome_metodo, preparo):
+                        encontrados_no_preparo.append(t)
+                    else:
+                        fora_do_preparo.append(nome_metodo)
+
+                if fora_do_preparo:
+                    self.log(f"  ℹ ID {sid}: {len(fora_do_preparo)} método(s) em outros Preparos ignorados: {fora_do_preparo[:3]}")
+
+                if not encontrados_no_preparo:
+                    self.log(f"  ⚠ ID {sid}: nenhum método do Preparo {preparo} encontrado no myLIMS.")
+                    linhas.append(_linha_nao_encontrada(sid, entrada, f"nenhum método do Preparo {preparo} encontrado"))
+                    self.progress.emit(15 + int(i / total * 80))
+                    continue
+
+                for t in encontrados_no_preparo:
+                    linhas.append(_tarefa_para_linha(t, entrada))
+
+                self.log(f"  ✓ ID {sid}: {len(encontrados_no_preparo)} método(s) do Preparo {preparo} encontrados.")
                 self.progress.emit(15 + int(i / total * 80))
 
             self.progress.emit(100)
@@ -706,8 +723,61 @@ class ColetaWorker(QThread):
             self.error.emit(str(e))
 
 
+def _tarefa_para_linha(item: Dict, entrada: Dict) -> Dict[str, Any]:
+    sample = first_value(item, ["Sample"], {}) or {}
+    method = first_value(item, ["Method"], {}) or {}
+    service = first_value(item, ["ServiceArea"], {}) or {}
+    etapa = _extrair_etapa(item)
+
+    sample_id = first_value(sample, ["Id"], first_value(item, ["SampleId"], ""))
+    metodo = first_text(method, ["Identification"])
+    coleta = parse_date(first_value(sample, ["TakenDateTime"], None))
+    recebido = parse_date(first_value(sample, ["ReceivedTime"], None))
+    prazo = parse_date(first_value(item, ["AnalysisDeadline"], None))
+
+    return {
+        "__ID_AMOSTRA__": str(sample_id),
+        "__METODO__": metodo,
+        "__SAMPLE_METHOD_ID__": first_value(item, ["SampleMethodId", "Id"], ""),
+        "_NAO_ENCONTRADO": False,
+        "ID Amostra": str(sample_id),
+        "Nº Amostra": first_text(sample, ["ControlNumber"]),
+        "Identificação": first_text(sample, ["Identification"]),
+        "Matriz": entrada.get("Matriz", ""),
+        "CA": entrada.get("CA", ""),
+        "Preparo": entrada.get("Preparo", ""),
+        "Método": metodo,
+        "Etapa": etapa or "Preparação",
+        "Área Serviço": first_text(service, ["Identification"]),
+        "Data Coleta": fmt_date(coleta),
+        "Data Recebimento": fmt_date(recebido),
+        "Prazo Análise": fmt_date(prazo),
+    }
+
+
+def _linha_nao_encontrada(sid: str, entrada: Dict, motivo: str) -> Dict[str, Any]:
+    return {
+        "__ID_AMOSTRA__": sid,
+        "__METODO__": "",
+        "__SAMPLE_METHOD_ID__": "",
+        "_NAO_ENCONTRADO": True,
+        "ID Amostra": sid,
+        "Nº Amostra": "",
+        "Identificação": "",
+        "Matriz": entrada.get("Matriz", ""),
+        "CA": entrada.get("CA", ""),
+        "Preparo": entrada.get("Preparo", ""),
+        "Método": f"⚠ {motivo}",
+        "Etapa": "",
+        "Área Serviço": "",
+        "Data Coleta": "",
+        "Data Recebimento": "",
+        "Prazo Análise": "",
+    }
+
+
 # ---------------------------------------------------------------------------
-# Helpers Selenium (ações na tela myLIMS)
+# Helpers Selenium
 # ---------------------------------------------------------------------------
 
 ABC_UP = "ABCDEFGHIJKLMNOPQRSTUVWXYZÁÀÂÃÉÊÍÓÔÕÚÇ"
@@ -757,7 +827,6 @@ def _texto_modal_sucesso(txt: Any) -> bool:
 
 
 def _confirmar_modal(driver) -> Optional[str]:
-    # Alerta nativo
     try:
         alert = driver.switch_to.alert
         _ = alert.text
@@ -805,7 +874,7 @@ def _aguardar_e_confirmar(driver, timeout: int = 8) -> Optional[str]:
     return None
 
 
-def _clicar_com_confirmacoes(driver, textos: List[str], timeout: int = 75, log=None) -> Optional[str]:
+def _clicar_com_confirmacoes(driver, textos: List[str], timeout: int = 75) -> Optional[str]:
     deadline = time.monotonic() + timeout
     ultimo_modal = None
     while time.monotonic() <= deadline:
@@ -836,7 +905,7 @@ def _escolher_linha(textos: List[str], sample_id: str, metodo: str) -> int:
     if not exatos:
         raise RuntimeError(f"Linha não encontrada: ID {sample_id}, método {metodo}.")
     if len(exatos) > 1:
-        raise RuntimeError(f"Seleção ambígua: {len(exatos)} linhas para ID {sample_id}.")
+        raise RuntimeError(f"Seleção ambígua: {len(exatos)} linhas para ID {sample_id}, método {metodo}.")
     return exatos[0]
 
 
@@ -852,21 +921,30 @@ def _linha_presente(textos: List[str], sample_id: str, metodo: str) -> bool:
 # Interface principal
 # ---------------------------------------------------------------------------
 
+COLS_VISIVEIS = [
+    "ID Amostra", "Nº Amostra", "Identificação",
+    "Matriz", "CA", "Preparo", "Método", "Etapa", "Área Serviço",
+    "Data Coleta", "Data Recebimento", "Prazo Análise",
+]
+COLS_INTERNAS = ["__ID_AMOSTRA__", "__METODO__", "__SAMPLE_METHOD_ID__", "_NAO_ENCONTRADO"]
+TODAS_COLS = COLS_VISIVEIS + COLS_INTERNAS
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Metais – Preparação → Análise")
-        self.resize(1400, 820)
+        self.resize(1450, 830)
 
         self.driver = None
-        self.linhas: List[Dict] = []
         self.worker: Optional[ColetaWorker] = None
+        self.tabela_metodos: Optional[TabelaMetodos] = None
 
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
 
-        # --- Grupo de controles ---
+        # --- Controles ---
         box = QGroupBox("Configuração")
         grid = QGridLayout(box)
 
@@ -876,12 +954,17 @@ class MainWindow(QMainWindow):
         self.senha_input.setPlaceholderText("senha")
         self.senha_input.setEchoMode(QLineEdit.EchoMode.Password)
 
-        self.entrada_path = QLineEdit()
-        self.entrada_path.setPlaceholderText("Caminho da planilha_entrada.xlsx")
-        self.entrada_path.setText(ARQ_ENTRADA)
+        self.entrada_path = QLineEdit(ARQ_ENTRADA)
+        self.entrada_path.setPlaceholderText("planilha_entrada.xlsx")
         self.btn_browse = QPushButton("...")
         self.btn_browse.setMaximumWidth(36)
         self.btn_browse.clicked.connect(self.browse_entrada)
+
+        self.metodos_path = QLineEdit(ARQ_METODOS)
+        self.metodos_path.setPlaceholderText("Metodos_Metais.xlsx")
+        self.btn_browse_met = QPushButton("...")
+        self.btn_browse_met.setMaximumWidth(36)
+        self.btn_browse_met.clicked.connect(self.browse_metodos)
 
         self.btn_run = QPushButton("Carregar do myLIMS")
         self.btn_run.clicked.connect(self.run)
@@ -890,11 +973,14 @@ class MainWindow(QMainWindow):
         self.btn_realizar.setEnabled(False)
         self.btn_realizar.clicked.connect(self.realizar_selecionados)
 
-        self.btn_export_hist = QPushButton("Abrir histórico")
-        self.btn_export_hist.clicked.connect(self.abrir_historico)
+        self.btn_hist = QPushButton("Abrir histórico")
+        self.btn_hist.clicked.connect(self.abrir_historico)
 
-        self.btn_criar_planilhas = QPushButton("Criar planilhas modelo")
-        self.btn_criar_planilhas.clicked.connect(self.criar_planilhas)
+        self.btn_criar = QPushButton("Criar planilhas modelo")
+        self.btn_criar.clicked.connect(self.criar_planilhas)
+
+        self.btn_ver_metodos = QPushButton("Ver tabela de métodos")
+        self.btn_ver_metodos.clicked.connect(self.ver_tabela_metodos)
 
         grid.addWidget(QLabel("Login:"), 0, 0)
         grid.addWidget(self.login_input, 0, 1)
@@ -902,12 +988,16 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.senha_input, 0, 3)
         grid.addWidget(self.btn_run, 0, 4)
         grid.addWidget(self.btn_realizar, 0, 5)
-        grid.addWidget(self.btn_export_hist, 0, 6)
-        grid.addWidget(self.btn_criar_planilhas, 0, 7)
+        grid.addWidget(self.btn_hist, 0, 6)
+        grid.addWidget(self.btn_criar, 0, 7)
+        grid.addWidget(self.btn_ver_metodos, 0, 8)
 
         grid.addWidget(QLabel("Planilha entrada:"), 1, 0)
-        grid.addWidget(self.entrada_path, 1, 1, 1, 3)
-        grid.addWidget(self.btn_browse, 1, 4)
+        grid.addWidget(self.entrada_path, 1, 1, 1, 2)
+        grid.addWidget(self.btn_browse, 1, 3)
+        grid.addWidget(QLabel("Tabela métodos:"), 1, 4)
+        grid.addWidget(self.metodos_path, 1, 5, 1, 2)
+        grid.addWidget(self.btn_browse_met, 1, 7)
 
         layout.addWidget(box)
 
@@ -918,13 +1008,13 @@ class MainWindow(QMainWindow):
         self.tbl = QTableWidget()
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-
-        self.tabs.addTab(self.tbl, "Itens Preparação – Metais")
+        self.tabs.addTab(self.tbl, "Itens – Preparação/Metais")
         self.tabs.addTab(self.log_text, "Log")
         layout.addWidget(self.tabs, 1)
 
         self._info = QLabel(
-            "Preencha planilha_entrada.xlsx com ID Amostra, Matriz e CA → clique em 'Carregar do myLIMS'."
+            "Preencha planilha_entrada.xlsx (ID Amostra, Matriz, CA, Preparo) "
+            "e clique em 'Carregar do myLIMS'."
         )
         layout.addWidget(self._info)
 
@@ -933,21 +1023,35 @@ class MainWindow(QMainWindow):
         self.log_text.append(msg)
 
     def browse_entrada(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Selecionar planilha de entrada", PASTA_APP, "Excel (*.xlsx)")
+        path, _ = QFileDialog.getOpenFileName(self, "Planilha de entrada", PASTA_APP, "Excel (*.xlsx)")
         if path:
             self.entrada_path.setText(path)
 
+    def browse_metodos(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Tabela de métodos", PASTA_APP, "Excel (*.xlsx)")
+        if path:
+            self.metodos_path.setText(path)
+
     def criar_planilhas(self):
         try:
-            import importlib, importlib.util
-            spec = importlib.util.spec_from_file_location("criar_planilhas", os.path.join(PASTA_APP, "criar_planilhas.py"))
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            mod.criar_entrada()
-            mod.criar_historico()
-            QMessageBox.information(self, "Planilhas criadas", f"Arquivos prontos em:\n{PASTA_APP}")
+            _criar_planilha_entrada()
+            _criar_historico_vazio()
+            QMessageBox.information(self, "Planilhas criadas",
+                f"planilha_entrada.xlsx e historico_metais.xlsx criados em:\n{PASTA_APP}")
         except Exception as e:
             QMessageBox.critical(self, "Erro", str(e))
+
+    def ver_tabela_metodos(self):
+        cam = self.metodos_path.text().strip()
+        if not os.path.exists(cam):
+            QMessageBox.warning(self, "Arquivo não encontrado", cam)
+            return
+        try:
+            tm = TabelaMetodos(cam)
+            resumo = tm.resumo()
+            QMessageBox.information(self, "Tabela de métodos por Preparo", resumo or "(vazia)")
+        except Exception as e:
+            QMessageBox.critical(self, "Erro ao ler tabela", str(e))
 
     def abrir_historico(self):
         if not os.path.exists(ARQ_HISTORICO):
@@ -964,9 +1068,17 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------
     def run(self):
-        caminho = self.entrada_path.text().strip()
-        if not caminho or not os.path.exists(caminho):
-            QMessageBox.warning(self, "Arquivo não encontrado", f"Arquivo não encontrado:\n{caminho}\n\nClique em 'Criar planilhas modelo' primeiro.")
+        caminho_entrada = self.entrada_path.text().strip()
+        caminho_metodos = self.metodos_path.text().strip()
+
+        if not os.path.exists(caminho_entrada):
+            QMessageBox.warning(self, "Arquivo não encontrado",
+                f"Planilha de entrada não encontrada:\n{caminho_entrada}\n\n"
+                "Clique em 'Criar planilhas modelo' para gerar o template.")
+            return
+        if not os.path.exists(caminho_metodos):
+            QMessageBox.warning(self, "Arquivo não encontrado",
+                f"Tabela de métodos não encontrada:\n{caminho_metodos}")
             return
 
         login = self.login_input.text().strip()
@@ -976,29 +1088,48 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            entradas = ler_planilha_entrada(caminho)
+            entradas = ler_planilha_entrada(caminho_entrada)
         except Exception as e:
             QMessageBox.critical(self, "Erro ao ler planilha", str(e))
             return
 
         if not entradas:
-            QMessageBox.warning(self, "Planilha vazia", "Nenhum ID Amostra encontrado na planilha de entrada.")
+            QMessageBox.warning(self, "Planilha vazia", "Nenhum ID Amostra encontrado.")
             return
 
-        self.log(f"IDs carregados da planilha: {[e['ID Amostra'] for e in entradas]}")
+        # Valida que todos têm Preparo
+        sem_preparo = [e["ID Amostra"] for e in entradas if not e.get("Preparo")]
+        if sem_preparo:
+            resp = QMessageBox.question(
+                self, "Preparo não informado",
+                f"Os IDs a seguir não têm Preparo preenchido:\n{', '.join(sem_preparo)}\n\n"
+                "Sem o Preparo o app não sabe quais métodos realizar. Continuar mesmo assim?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if resp != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            self.tabela_metodos = TabelaMetodos(caminho_metodos)
+            self.log(f"Tabela de métodos carregada: {caminho_metodos}")
+            self.log(self.tabela_metodos.resumo())
+        except Exception as e:
+            QMessageBox.critical(self, "Erro ao ler tabela de métodos", str(e))
+            return
+
+        self.log(f"IDs na entrada: {[e['ID Amostra'] for e in entradas]}")
 
         encerrar_driver(self.driver)
         if self.worker and self.worker.driver is self.driver:
             self.worker.driver = None
         self.driver = None
-        self.linhas = []
 
         self.btn_run.setEnabled(False)
         self.btn_realizar.setEnabled(False)
         self.progress.setValue(0)
         self.log_text.clear()
 
-        self.worker = ColetaWorker(login, senha, entradas)
+        self.worker = ColetaWorker(login, senha, entradas, self.tabela_metodos)
         self.worker.log_msg.connect(self.log)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.done.connect(self.on_done)
@@ -1008,16 +1139,15 @@ class MainWindow(QMainWindow):
 
     def on_done(self, linhas: List[Dict]):
         self.driver = self.worker.driver if self.worker else None
-        self.linhas = linhas
         self._popular_tabela(linhas)
-        encontrados = sum(1 for l in linhas if l.get("__METODO__"))
-        self.btn_realizar.setEnabled(encontrados > 0 and self.driver is not None)
+        validos = sum(1 for l in linhas if not l.get("_NAO_ENCONTRADO"))
+        self.btn_realizar.setEnabled(validos > 0 and self.driver is not None)
         self._info.setText(
-            f"{encontrados} método(s) em Preparação/Metais encontrados. "
-            "Selecione os itens e clique em 'Realizar selecionados'."
+            f"{validos} método(s) encontrados em Preparação/Metais. "
+            "Selecione e clique em 'Realizar selecionados'."
         )
         self.tabs.setCurrentWidget(self.tbl)
-        self.log(f"Carregamento concluído. {encontrados} método(s) prontos.")
+        self.log(f"Concluído. {validos} método(s) prontos para realizar.")
 
     def on_error(self, msg: str):
         encerrar_driver(self.driver)
@@ -1030,64 +1160,55 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------
     def _popular_tabela(self, linhas: List[Dict]):
-        table = self.tbl
-        table.clear()
-        table.setSortingEnabled(False)
+        tbl = self.tbl
+        tbl.clear()
+        tbl.setSortingEnabled(False)
 
         if not linhas:
-            table.setRowCount(0)
-            table.setColumnCount(0)
+            tbl.setRowCount(0)
+            tbl.setColumnCount(0)
             return
 
-        # Colunas visíveis (sem as internas __)
-        cols_visiveis = [
-            "ID Amostra", "Nº Amostra", "Identificação",
-            "Matriz", "CA", "Método", "Etapa", "Área Serviço",
-            "Data Coleta", "Data Recebimento", "Prazo Análise",
-        ]
-        cols_internas = ["__ID_AMOSTRA__", "__METODO__", "__SAMPLE_METHOD_ID__"]
-        todas_cols = cols_visiveis + cols_internas
+        tbl.setColumnCount(len(TODAS_COLS))
+        tbl.setRowCount(len(linhas))
+        tbl.setHorizontalHeaderLabels(TODAS_COLS)
 
-        table.setColumnCount(len(todas_cols))
-        table.setRowCount(len(linhas))
-        table.setHorizontalHeaderLabels(todas_cols)
-
-        # Oculta colunas internas
-        for idx in range(len(cols_visiveis), len(todas_cols)):
-            table.setColumnHidden(idx, True)
+        for idx in range(len(COLS_VISIVEIS), len(TODAS_COLS)):
+            tbl.setColumnHidden(idx, True)
 
         for r, linha in enumerate(linhas):
-            for c, col in enumerate(todas_cols):
+            nao_enc = bool(linha.get("_NAO_ENCONTRADO"))
+            for c, col in enumerate(TODAS_COLS):
                 val = linha.get(col, "")
                 item = QTableWidgetItem(str(val) if val is not None else "")
-                nao_encontrado = "(não encontrado" in str(linha.get("Método", ""))
-                if nao_encontrado:
+                if nao_enc:
                     item.setBackground(Qt.GlobalColor.yellow)
-                table.setItem(r, c, item)
+                tbl.setItem(r, c, item)
 
-        table.setSortingEnabled(True)
-        table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        table.horizontalHeader().setStretchLastSection(False)
-        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        table.setWordWrap(False)
-        table.resizeColumnsToContents()
+        tbl.setSortingEnabled(True)
+        tbl.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        tbl.horizontalHeader().setStretchLastSection(False)
+        tbl.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        tbl.setWordWrap(False)
+        tbl.resizeColumnsToContents()
 
     def _linhas_selecionadas(self) -> List[Dict]:
         selected = self.tbl.selectionModel().selectedRows()
         if not selected:
             return []
-        todas_cols = [self.tbl.horizontalHeaderItem(c).text() for c in range(self.tbl.columnCount())]
         resultado = []
         for idx in selected:
             r = idx.row()
             data = {}
-            for c, col in enumerate(todas_cols):
-                item = self.tbl.item(r, c)
-                data[col] = item.text() if item else ""
+            for c in range(self.tbl.columnCount()):
+                h = self.tbl.horizontalHeaderItem(c)
+                cell = self.tbl.item(r, c)
+                if h:
+                    data[h.text()] = cell.text() if cell else ""
             resultado.append(data)
         return resultado
 
@@ -1098,20 +1219,16 @@ class MainWindow(QMainWindow):
             return
 
         rows = self._linhas_selecionadas()
-        if not rows:
-            QMessageBox.warning(self, "Seleção vazia", "Selecione pelo menos um item.")
-            return
-
-        # Filtra itens sem método (não encontrados)
         rows_validas = [r for r in rows if r.get("__METODO__")]
         if not rows_validas:
-            QMessageBox.warning(self, "Sem métodos válidos", "Os itens selecionados não possuem métodos encontrados no myLIMS.")
+            QMessageBox.warning(self, "Seleção inválida",
+                "Selecione itens válidos (não marcados em amarelo).")
             return
 
         reply = QMessageBox.question(
-            self,
-            "Confirmar realização",
-            f"Realizar etapa para {len(rows_validas)} item(ns) selecionado(s)?\n\nEssa ação altera o status no myLIMS.",
+            self, "Confirmar realização",
+            f"Realizar etapa para {len(rows_validas)} item(ns) selecionado(s)?\n\n"
+            "Essa ação altera o status no myLIMS.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -1119,7 +1236,7 @@ class MainWindow(QMainWindow):
 
         erros = []
         registros_hist = []
-        realizados_keys = set()
+        realizados_keys: set = set()
 
         for row in rows_validas:
             sample_id = row.get("__ID_AMOSTRA__") or row.get("ID Amostra", "")
@@ -1129,9 +1246,7 @@ class MainWindow(QMainWindow):
                 continue
 
             try:
-                # Fecha modal de sucesso pendente
                 _aguardar_e_confirmar(self.driver, timeout=2)
-
                 self.log(f"Realizando ID {sample_id} | {metodo}")
                 self._realizar_um_item(str(sample_id), str(metodo))
                 self.log(f"✓ OK: ID {sample_id} | {metodo}")
@@ -1142,44 +1257,41 @@ class MainWindow(QMainWindow):
                     "ID Amostra": sample_id,
                     "Matriz": row.get("Matriz", ""),
                     "CA": row.get("CA", ""),
+                    "Preparo": row.get("Preparo", ""),
                     "Método": metodo,
                     "Status": "Realizado",
                     "Observação": "",
                 })
-
-                # Remove linha da tabela
                 self._remover_linha_tabela(sample_id, metodo)
 
             except Exception as e:
-                msg_erro = f"ID {sample_id} | {metodo}: {e}"
-                self.log(f"ERRO: {msg_erro}")
-                erros.append(msg_erro)
+                msg_err = f"ID {sample_id} | {metodo}: {e}"
+                self.log(f"ERRO: {msg_err}")
+                erros.append(msg_err)
                 registros_hist.append({
                     "Data Processamento": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
                     "ID Amostra": sample_id,
                     "Matriz": row.get("Matriz", ""),
                     "CA": row.get("CA", ""),
+                    "Preparo": row.get("Preparo", ""),
                     "Método": metodo,
                     "Status": "Erro",
                     "Observação": str(e),
                 })
 
-        # Grava histórico
         if registros_hist:
             try:
                 gravar_historico(registros_hist)
-                self.log(f"Histórico atualizado: {len(registros_hist)} registro(s) em {ARQ_HISTORICO}")
+                self.log(f"Histórico: {len(registros_hist)} registro(s) em {ARQ_HISTORICO}")
             except Exception as e:
                 self.log(f"Aviso: falha ao gravar histórico: {e}")
 
         if erros:
             QMessageBox.warning(self, "Concluído com erros", "\n".join(erros[:10]))
         else:
-            QMessageBox.information(self, "Concluído", "Itens realizados com sucesso e histórico atualizado.")
+            QMessageBox.information(self, "Concluído", "Itens realizados e histórico atualizado.")
 
     def _remover_linha_tabela(self, sample_id: str, metodo: str):
-        """Remove da tabela as linhas já realizadas."""
-        # Descobre índices de colunas internas
         col_id = col_met = -1
         for c in range(self.tbl.columnCount()):
             h = self.tbl.horizontalHeaderItem(c)
@@ -1188,18 +1300,16 @@ class MainWindow(QMainWindow):
             if h and h.text() == "__METODO__":
                 col_met = c
 
-        linhas_remover = []
+        para_remover = []
         for r in range(self.tbl.rowCount()):
-            id_cell = self.tbl.item(r, col_id) if col_id >= 0 else None
-            met_cell = self.tbl.item(r, col_met) if col_met >= 0 else None
-            if (
-                id_cell and met_cell
-                and id_cell.text().strip() == str(sample_id).strip()
-                and norm(met_cell.text()) == norm(metodo)
-            ):
-                linhas_remover.append(r)
+            id_c = self.tbl.item(r, col_id) if col_id >= 0 else None
+            met_c = self.tbl.item(r, col_met) if col_met >= 0 else None
+            if (id_c and met_c
+                    and id_c.text().strip() == str(sample_id).strip()
+                    and norm(met_c.text()) == norm(metodo)):
+                para_remover.append(r)
 
-        for r in reversed(linhas_remover):
+        for r in reversed(para_remover):
             self.tbl.removeRow(r)
 
     # ------------------------------------------------------------------
@@ -1209,7 +1319,7 @@ class MainWindow(QMainWindow):
 
         driver.get(GRID_URL)
 
-        # Preenche filtro ID
+        # Preenche filtro Id
         xpaths_id = [
             "//label[normalize-space()='Id']/following::input[1]",
             "//*[normalize-space()='Id']/following::input[1]",
@@ -1225,7 +1335,6 @@ class MainWindow(QMainWindow):
                     break
             except Exception:
                 pass
-
         if campo_id is None:
             raise RuntimeError("Campo de filtro 'Id' não encontrado.")
 
@@ -1249,46 +1358,40 @@ class MainWindow(QMainWindow):
         # Aguarda linha aparecer
         def linha_carregada(_d):
             trs = _d.find_elements(By.XPATH, "//table//tbody//tr | //div[contains(@class,'k-grid-content')]//tr")
-            textos = []
-            for tr in trs:
-                try:
-                    textos.append(tr.text or "")
-                except Exception:
-                    continue
+            textos = [tr.text or "" for tr in trs]
             return _linha_presente(textos, sample_id, metodo)
 
         wait.until(linha_carregada)
 
         # Seleciona linha
         trs = driver.find_elements(By.XPATH, "//table//tbody//tr | //div[contains(@class,'k-grid-content')]//tr")
-        textos = []
-        trs_validas = []
+        textos, trs_val = [], []
         for tr in trs:
             try:
                 textos.append(tr.text or "")
-                trs_validas.append(tr)
+                trs_val.append(tr)
             except Exception:
                 continue
 
         idx = _escolher_linha(textos, sample_id, metodo)
-        tr = trs_validas[idx]
+        tr = trs_val[idx]
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", tr)
         time.sleep(0.2)
         tr.click()
 
-        # 1) Clica Realizar
+        # 1) Realizar
         _clicar_btn(driver, ["Realizar"], timeout=30)
 
-        # 2) Confirma modal intermediário se aparecer antes de Realizar Etapa
+        # 2) Modal intermediário (ex.: prazo vencido)
         tipo = _aguardar_e_confirmar(driver, timeout=4)
         if tipo:
             self.log("Modal intermediário confirmado.")
 
-        # 3) Clica Realizar Etapa (com paciência para modais no caminho)
+        # 3) Realizar Etapa
         url_antes = driver.current_url
-        _clicar_com_confirmacoes(driver, ["Realizar Etapa"], timeout=75, log=self.log)
+        _clicar_com_confirmacoes(driver, ["Realizar Etapa"], timeout=75)
 
-        # 4) Aguarda confirmação final (modal de sucesso)
+        # 4) Confirmação final
         tipo = _aguardar_e_confirmar(driver, timeout=15)
         if tipo == "sucesso":
             self.log("Modal de sucesso confirmado.")
@@ -1296,7 +1399,6 @@ class MainWindow(QMainWindow):
         if tipo:
             self.log("Confirmação final realizada.")
 
-        # Aguarda sair da tela de etapa
         def etapa_finalizada(_d):
             if _d.current_url != url_antes:
                 return True
@@ -1310,7 +1412,6 @@ class MainWindow(QMainWindow):
             return True
 
         WebDriverWait(driver, 30).until(etapa_finalizada)
-
         tipo = _aguardar_e_confirmar(driver, timeout=5)
         if tipo == "sucesso":
             self.log("Modal de sucesso confirmado.")
@@ -1323,6 +1424,92 @@ class MainWindow(QMainWindow):
             encerrar_driver(self.worker.driver)
             self.worker.driver = None
         event.accept()
+
+
+# ---------------------------------------------------------------------------
+# Criação de planilhas modelo
+# ---------------------------------------------------------------------------
+
+def _criar_planilha_entrada():
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Entrada"
+
+    lado = Side(style="thin")
+    borda = Border(left=lado, right=lado, top=lado, bottom=lado)
+    fill_h = PatternFill("solid", fgColor="1F4E79")
+    font_h = Font(bold=True, color="FFFFFF", size=11)
+    alinha_c = Alignment(horizontal="center", vertical="center")
+
+    cab = ["ID Amostra", "Matriz", "CA", "Preparo"]
+    for c, txt in enumerate(cab, 1):
+        cell = ws.cell(row=1, column=c, value=txt)
+        cell.fill = fill_h; cell.font = font_h
+        cell.alignment = alinha_c; cell.border = borda
+
+    fill_ex = PatternFill("solid", fgColor="D9E1F2")
+    exemplos = [
+        (12345, "Água", "CA-2024-001", "A"),
+        (12346, "Solo", "CA-2024-002", "B"),
+        (12347, "Efluente", "CA-2024-003", "A"),
+    ]
+    for r, vals in enumerate(exemplos, 2):
+        for c, v in enumerate(vals, 1):
+            cell = ws.cell(row=r, column=c, value=v)
+            cell.fill = fill_ex; cell.border = borda
+            cell.alignment = Alignment(horizontal="center")
+
+    # Instruções
+    ws.cell(row=1, column=6, value="INSTRUÇÕES").font = Font(bold=True)
+    instrucoes = [
+        "ID Amostra: número do myLIMS.",
+        "Matriz: Água, Solo, Efluente, etc.",
+        "CA: código do Controle Analítico (opcional).",
+        "Preparo: A, B, C, D ou E (conforme Metodos_Metais.xlsx).",
+        "  Preparo A → baixa em Dureza, Metais Totais I, II, etc.",
+        "  Preparo B → baixa em Metais Dissolvidos I, II, etc.",
+        "  Preparo C → baixa em Mercúrio Dissolvido, etc.",
+        "  Preparo D → baixa em Mercúrio Total, etc.",
+        "  Preparo E → baixa em Cromo Hexavalente, etc.",
+        "Salve antes de carregar no app.",
+    ]
+    for i, txt in enumerate(instrucoes, 2):
+        ws.cell(row=i, column=6, value=txt).font = Font(italic=True, color="595959")
+
+    ws.column_dimensions["A"].width = 14
+    ws.column_dimensions["B"].width = 16
+    ws.column_dimensions["C"].width = 18
+    ws.column_dimensions["D"].width = 10
+    ws.column_dimensions["E"].width = 4
+    ws.column_dimensions["F"].width = 60
+    ws.row_dimensions[1].height = 22
+    wb.save(ARQ_ENTRADA)
+
+
+def _criar_historico_vazio():
+    if os.path.exists(ARQ_HISTORICO):
+        return
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Histórico"
+    lado = Side(style="thin")
+    borda = Border(left=lado, right=lado, top=lado, bottom=lado)
+    fill_h = PatternFill("solid", fgColor="375623")
+    font_h = Font(bold=True, color="FFFFFF", size=11)
+    cab = ["Data Processamento", "ID Amostra", "Matriz", "CA", "Preparo", "Método", "Status", "Observação"]
+    for c, txt in enumerate(cab, 1):
+        cell = ws.cell(row=1, column=c, value=txt)
+        cell.fill = fill_h; cell.font = font_h
+        cell.alignment = Alignment(horizontal="center"); cell.border = borda
+    for c, larg in enumerate([22, 14, 14, 18, 10, 42, 14, 40], 1):
+        ws.column_dimensions[get_column_letter(c)].width = larg
+    ws.row_dimensions[1].height = 22
+    wb.save(ARQ_HISTORICO)
 
 
 # ---------------------------------------------------------------------------
