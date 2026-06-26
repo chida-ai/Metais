@@ -365,12 +365,22 @@ def _iniciar_navegador_impl():
     raise RuntimeError("Não encontrei Chrome nem Edge instalado.")
 
 
+def mensagem_inicio_navegador(erro: Any) -> str:
+    texto = str(erro)
+    if "DevToolsActivePort" in texto or "Chrome failed to start" in texto:
+        return (
+            "O perfil do Chrome usado pelo dashboard já está aberto ou ficou preso. "
+            "Feche a janela automatizada do myLIMS e tente novamente."
+        )
+    return texto
+
+
 def iniciar_navegador():
     carregar_dependencias_runtime()
     try:
         return _iniciar_navegador_impl()
     except Exception as exc:
-        raise RuntimeError(str(exc)) from exc
+        raise RuntimeError(mensagem_inicio_navegador(exc)) from exc
 
 
 def encerrar_driver(driver: Any) -> None:
@@ -389,26 +399,34 @@ def texto_body_driver(driver: Any) -> str:
         return ""
 
 
-def muitos_usuarios(driver: Any) -> bool:
-    txt = norm(texto_body_driver(driver))
-    return "MUITOS" in txt and "USU" in txt
+def texto_muitos_usuarios(txt: Any) -> bool:
+    texto = norm(txt)
+    return "MUITOS" in texto and ("USUARIOS" in texto or ("USU" in texto and "RIOS" in texto))
 
 
-def tentar_novamente_muitos_usuarios(driver: Any) -> bool:
-    if not muitos_usuarios(driver):
+def pagina_muitos_usuarios(driver: Any) -> bool:
+    return texto_muitos_usuarios(texto_body_driver(driver))
+
+
+ABC_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZÁÀÂÃÉÊÍÓÔÕÚÇ"
+ABC_LOWER = "abcdefghijklmnopqrstuvwxyzáàâãéêíóôõúç"
+
+
+def clicar_tentar_novamente_muitos_usuarios(driver: Any) -> bool:
+    if not pagina_muitos_usuarios(driver):
         return False
-    xp = (
-        "//*[self::button or self::a or @role='button']"
-        "[contains(translate(normalize-space(.),"
-        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'tentar novamente')]"
-    )
-    for btn in driver.find_elements(By.XPATH, xp):
-        try:
-            if btn.is_displayed() and btn.is_enabled():
-                driver.execute_script("arguments[0].click();", btn)
-                return True
-        except Exception:
-            continue
+    xpaths = [
+        f"//button[contains(translate(normalize-space(.), '{ABC_UPPER}', '{ABC_LOWER}'), 'tentar novamente')]",
+        f"//*[self::button or self::a or @role='button'][contains(translate(normalize-space(.), '{ABC_UPPER}', '{ABC_LOWER}'), 'tentar novamente')]",
+    ]
+    for xp in xpaths:
+        for btn in driver.find_elements(By.XPATH, xp):
+            try:
+                if btn.is_displayed() and btn.is_enabled():
+                    driver.execute_script("arguments[0].click();", btn)
+                    return True
+            except Exception:
+                continue
     return False
 
 
@@ -421,9 +439,9 @@ class MyLimsClient:
         self.driver = driver
         self.log = log
         self.session = None
-        self._atualizar_sessao()
+        self.update_session()
 
-    def _atualizar_sessao(self):
+    def update_session(self):
         self.session = requests.Session()
         try:
             ua = self.driver.execute_script("return navigator.userAgent;")
@@ -645,21 +663,21 @@ class ColetaWorker(QThread):
                 if not clicou:
                     p.send_keys(Keys.ENTER)
 
-            self.log("Validando sessão API...")
+            self.log("Validando sessão via API...")
             client = MyLimsClient(self.driver, self.log)
             deadline = time.time() + 600
-            ultimo_retry = 0.0
+            ultimo_retry_muitos_usuarios = 0.0
             while time.time() < deadline:
-                if muitos_usuarios(self.driver):
-                    if time.time() - ultimo_retry >= 15:
-                        self.log("Muitos usuários. Tentando novamente...")
-                        if tentar_novamente_muitos_usuarios(self.driver):
-                            ultimo_retry = time.time()
+                if pagina_muitos_usuarios(self.driver):
+                    if time.time() - ultimo_retry_muitos_usuarios >= 15:
+                        self.log("myLIMS informou 'Muitos usuarios'. Tentando novamente...")
+                        if clicar_tentar_novamente_muitos_usuarios(self.driver):
+                            ultimo_retry_muitos_usuarios = time.time()
                             time.sleep(5)
                             continue
                     time.sleep(3)
                     continue
-                client._atualizar_sessao()
+                client.update_session()
                 if client.validar_sessao():
                     break
                 time.sleep(3)
@@ -780,8 +798,8 @@ def _linha_nao_encontrada(sid: str, entrada: Dict, motivo: str) -> Dict[str, Any
 # Helpers Selenium
 # ---------------------------------------------------------------------------
 
-ABC_UP = "ABCDEFGHIJKLMNOPQRSTUVWXYZÁÀÂÃÉÊÍÓÔÕÚÇ"
-ABC_LO = "abcdefghijklmnopqrstuvwxyzáàâãéêíóôõúç"
+ABC_UP = ABC_UPPER
+ABC_LO = ABC_LOWER
 
 
 def _xpaths_botao(texto: str) -> List[str]:
